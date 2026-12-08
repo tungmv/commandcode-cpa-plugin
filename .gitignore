@@ -1,0 +1,6 @@
+# Build output and credentials – never commit
+*.so
+*.h
+.env
+.env.*
+!.env.example
