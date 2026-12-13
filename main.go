@@ -4,9 +4,10 @@ package main
 CLIProxyAPI quota provider plugin for Command Code (commandcode.ai) Go-plan keys.
 
 Pure C ABI + JSON envelope, so it needs no dependency on the CLIProxyAPI module:
-the host only exchanges bytes with us. Only the quota_provider capability is
-declared — inference keeps flowing through the openai-compatibility channel that
-already exists in config.yaml.
+the host only exchanges bytes with us. Inference keeps flowing through the
+openai-compatibility channel that already exists in config.yaml, into the
+commandcode2api shim. That shim (shim/app.mjs) is embedded into this binary
+and auto-started by the plugin, so no separate shim service has to run.
 
 The compat auth's API key arrives in QuotaFetchRequest.Attributes["api_key"], so
 the key is read from the credential itself and never duplicated in plugin config.
@@ -53,16 +54,28 @@ import "C"
 
 import (
 	"bytes"
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unsafe"
 )
+
+// embeddedShim is the commandcode2api shim source (shim/app.mjs), embedded so
+// the plugin is self-contained: when CPA loads the .so, the plugin starts the
+// shim itself and no separate commandcode2api service has to be managed.
+
+//go:embed shim/app.mjs
+var embeddedShim []byte
 
 var debugTrace = os.Getenv("COMMANDCODE_PLUGIN_DEBUG") == "1"
 
@@ -104,7 +117,13 @@ var (
 	baseURL     atomic.Value // string
 	cliVer      atomic.Value // string
 	modelPrefix atomic.Value // string
+	shimEnvFile atomic.Value // string
+	shimNode    atomic.Value // string
+	shimAccts   atomic.Value // string
 	shutdownF   atomic.Bool
+
+	shimMu  sync.Mutex
+	shimCmd *exec.Cmd
 )
 
 func cfgString(store *atomic.Value, def string) string {
@@ -126,6 +145,9 @@ func init() {
 	baseURL.Store(defaultBase)
 	cliVer.Store(defaultClient)
 	modelPrefix.Store(defaultPrefix)
+	shimEnvFile.Store("")
+	shimNode.Store("")
+	shimAccts.Store("")
 }
 
 // ---- ABI types (mirrors sdk/pluginapi JSON) -------------------------------
@@ -273,14 +295,20 @@ type quotaEnvelope struct {
 	} `json:"period"`
 }
 
-// modelCatalog mirrors app.mjs MODELS. Keep in step when the roster changes.
-var modelCatalog = []struct {
+// staticCatalog is served when the embedded shim cannot answer (first load before
+// the shim is up, or the shim is externally managed and unreachable). The live
+// roster comes from the shim's /v1/models, which refreshes itself from Command
+// Code's own client catalog — so this list only has to be a sane floor, not
+// kept in step with every model release.
+type modelEntry struct {
 	name  string
 	alias string
 	ctx   int64
 	max   int64
 	input []string
-}{
+}
+
+var staticCatalog = []modelEntry{
 	{"deepseek/deepseek-v4.1-flash", "deepseek-v4.1-flash", 1000000, 131072, []string{"text"}},
 	{"deepseek/deepseek-v4.1-flash-fast", "deepseek-v4.1-flash-fast", 1000000, 131072, []string{"text"}},
 	{"deepseek/deepseek-v4.1-flash-ultrafast", "deepseek-v4.1-flash-ultrafast", 1048576, 131072, []string{"text"}},
@@ -309,6 +337,12 @@ var modelCatalog = []struct {
 	{"tencent/Hy3", "hy3", 262144, 65536, []string{"text"}},
 	{"nvidia/nemotron-3-ultra-550b-a55b", "nemotron-3-ultra", 1000000, 131072, []string{"text"}},
 	{"thinkingmachines/inkling", "inkling", 256000, 65536, []string{"text", "image"}},
+	{"meta/muse-ember", "muse-ember", 1048576, 65536, []string{"text", "image"}},
+	{"meta/muse-ember-1.1", "muse-ember-1.1", 1048576, 65536, []string{"text", "image"}},
+	{"meta/muse-ember-1.1:free", "muse-ember-1.1:free", 1048576, 65536, []string{"text", "image"}},
+	{"stealth/glyph-cluster:free", "glyph", 262144, 65536, []string{"text"}},
+	{"stealth/tinsel-alpha:free", "tinsel", 1048576, 65536, []string{"text", "image"}},
+	{"stealth/crux-alpha:free", "crux", 1048576, 65536, []string{"text", "image"}},
 }
 
 // configuredProviders returns the distinct compat provider keys and model
@@ -402,13 +436,16 @@ func cliproxyPluginFree(ptr unsafe.Pointer, length C.size_t) {
 }
 
 //export cliproxyPluginShutdown
-func cliproxyPluginShutdown() { shutdownF.Store(true) }
+func cliproxyPluginShutdown() {
+	shutdownF.Store(true)
+	stopShim()
+}
 
 func handleMethod(method string, request []byte) ([]byte, error) {
 	switch method {
 	case mRegister, mReconfigure:
 		// Plugin config may override the upstream base URL / CLI version.
-		base, ver, prefix := parseConfig(request)
+		base, ver, prefix, shimEnv, shimNodePath, shimAccounts := parseConfig(request)
 		if base != "" {
 			baseURL.Store(base)
 		}
@@ -418,6 +455,16 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 		if prefix != "" {
 			modelPrefix.Store(prefix)
 		}
+		if shimEnv != "" {
+			shimEnvFile.Store(shimEnv)
+		}
+		if shimNodePath != "" {
+			shimNode.Store(shimNodePath)
+		}
+		if shimAccounts != "" {
+			shimAccts.Store(shimAccounts)
+		}
+		go ensureShim(false)
 		return okEnvelope(registration{
 			SchemaVersion: schemaVersion,
 			Metadata: metadata{
@@ -428,7 +475,10 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 			},
 			Capabilities: capabilities{ModelProvider: true, QuotaProvider: true, AuthProvider: true},
 		})
-	case mQuiesce, mShutdown:
+	case mQuiesce:
+		return okEnvelope(map[string]any{})
+	case mShutdown:
+		stopShim()
 		return okEnvelope(map[string]any{})
 	case mQuotaIdent:
 		return okEnvelope(identifierResponse{Identifier: pluginID})
@@ -459,14 +509,17 @@ func handleMethod(method string, request []byte) ([]byte, error) {
 // where the YAML subtree arrives base64-encoded because it is a []byte field.
 // Older callers (and the local ABI harness) may send raw YAML instead, so both
 // shapes are accepted.
-func parseConfig(raw []byte) (base, ver, prefix string) {
+func parseConfig(raw []byte) (base, ver, prefix, shimEnv, shimNodePath, shimAccounts string) {
 	var doc struct {
-		ConfigYAML []byte `json:"config_yaml"`
-		BaseURL    string `json:"base_url"`
-		BaseURLCam string `json:"baseUrl"`
-		CLIVersion string `json:"cli_version"`
-		Version    string `json:"version"`
-		Prefix     string `json:"prefix"`
+		ConfigYAML   []byte `json:"config_yaml"`
+		BaseURL      string `json:"base_url"`
+		BaseURLCam   string `json:"baseUrl"`
+		CLIVersion   string `json:"cli_version"`
+		Version      string `json:"version"`
+		Prefix       string `json:"prefix"`
+		ShimEnvFile  string `json:"shim_env_file"`
+		ShimNodePath string `json:"node_path"`
+		Accounts     string `json:"accounts"`
 	}
 	trimmed := bytes.TrimSpace(raw)
 	// config_yaml is YAML, so a JSON decode of the scalars usually fails; that is
@@ -481,7 +534,10 @@ func parseConfig(raw []byte) (base, ver, prefix string) {
 	base = strings.TrimRight(strings.TrimSpace(firstNonEmpty(doc.BaseURL, doc.BaseURLCam, yamlScalar(cfgYAML, "base_url", "baseUrl"))), "/")
 	ver = strings.TrimSpace(firstNonEmpty(doc.CLIVersion, doc.Version, yamlScalar(cfgYAML, "cli_version", "version")))
 	prefix = strings.TrimSpace(firstNonEmpty(doc.Prefix, yamlScalar(cfgYAML, "prefix", "model_prefix", "modelPrefix")))
-	return base, ver, prefix
+	shimEnv = strings.TrimSpace(firstNonEmpty(doc.ShimEnvFile, yamlScalar(cfgYAML, "shim_env_file", "shimEnvFile", "env_file")))
+	shimNodePath = strings.TrimSpace(firstNonEmpty(doc.ShimNodePath, yamlScalar(cfgYAML, "node_path", "nodePath", "shim_node", "node")))
+	shimAccounts = strings.TrimSpace(firstNonEmpty(doc.Accounts, yamlScalar(cfgYAML, "accounts", "shim_accounts", "shimAccounts")))
+	return base, ver, prefix, shimEnv, shimNodePath, shimAccounts
 }
 
 // yamlScalar reads a top-level `key: value` from the plugin config subtree.
@@ -522,6 +578,210 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+// ---- Embedded commandcode2api shim ---------------------------------------
+//
+// The plugin embeds the shim (shim/app.mjs) and starts it as a child process
+// when CPA loads the plugin (and lazily on quota fetch), so deploying the
+// plugin is enough: no separate commandcode2api systemd service has to run.
+// If a shim is already healthy on the configured port (e.g. an externally
+// managed one), the plugin leaves it alone. Set COMMANDCODE_SHIM_AUTOSTART=0
+// to opt out entirely, COMMANDCODE_SHIM_ENV_FILE / COMMANDCODE_NODE to point
+// at a specific .env file / node binary; the plugin config keys shim_env_file
+// and node_path do the same.
+
+func shimLogf(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, "[commandcode plugin] shim: "+format+"\n", args...)
+}
+
+func parseEnvFile(path string) map[string]string {
+	out := map[string]string{}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return out
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		line = strings.TrimPrefix(line, "export ")
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		i := strings.Index(line, "=")
+		if i <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:i])
+		value := strings.TrimSpace(line[i+1:])
+		value = strings.Trim(value, "\"'")
+		out[key] = value
+	}
+	return out
+}
+
+func findShimEnvFile() string {
+	candidates := []string{
+		cfgString(&shimEnvFile, ""),
+		os.Getenv("COMMANDCODE_SHIM_ENV_FILE"),
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates, filepath.Join(home, "apps", "commandcode2api", ".env"))
+	}
+	if cwd, err := os.Getwd(); err == nil && cwd != "" {
+		candidates = append(candidates, filepath.Join(cwd, "apps", "commandcode2api", ".env"))
+	}
+	for _, c := range candidates {
+		if c == "" {
+			continue
+		}
+		if st, err := os.Stat(c); err == nil && !st.IsDir() {
+			return c
+		}
+	}
+	return ""
+}
+
+// shimTarget resolves the loopback host/port the shim should be on, honouring
+// COMMANDCODE_SHIM_PORT and the .env PORT/HOST when present.
+func shimTarget(envMap map[string]string) (host, port string) {
+	host = strings.TrimSpace(envMap["HOST"])
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	port = strings.TrimSpace(firstNonEmpty(os.Getenv("COMMANDCODE_SHIM_PORT"), envMap["PORT"]))
+	if port == "" {
+		port = "18611"
+	}
+	return host, port
+}
+
+func shimHealthy(host, port string) bool {
+	client := &http.Client{Timeout: 800 * time.Millisecond}
+	res, err := client.Get("http://" + host + ":" + port + "/health")
+	if err != nil {
+		return false
+	}
+	defer func() { _, _ = io.Copy(io.Discard, res.Body); _ = res.Body.Close() }()
+	return res.StatusCode == http.StatusOK
+}
+
+func extractShim() (string, error) {
+	dir, err := os.UserCacheDir()
+	if err != nil || dir == "" {
+		dir = os.TempDir()
+	}
+	dir = filepath.Join(dir, "cliproxy-commandcode-shim")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	path := filepath.Join(dir, "app.mjs")
+	if existing, err := os.ReadFile(path); err == nil && bytes.Equal(existing, embeddedShim) {
+		return path, nil
+	}
+	if err := os.WriteFile(path, embeddedShim, 0o600); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+func ensureShim(wait bool) {
+	if os.Getenv("COMMANDCODE_SHIM_AUTOSTART") == "0" {
+		return
+	}
+	shimMu.Lock()
+	defer shimMu.Unlock()
+	if shimCmd != nil {
+		return
+	}
+	envMap := map[string]string{}
+	envFile := findShimEnvFile()
+	if envFile != "" {
+		envMap = parseEnvFile(envFile)
+	}
+	host, port := shimTarget(envMap)
+	if shimHealthy(host, port) {
+		return // an externally managed shim already serves this port
+	}
+	script, errExtract := extractShim()
+	if errExtract != nil {
+		shimLogf("extract failed: %v", errExtract)
+		return
+	}
+	node := firstNonEmpty(cfgString(&shimNode, ""), os.Getenv("COMMANDCODE_NODE"))
+	if node == "" {
+		if p, errLook := exec.LookPath("node"); errLook == nil {
+			node = p
+		} else {
+			node = "/usr/bin/node"
+		}
+	}
+	// Child env: inherit ours, overlay the .env file (it stays the source of
+	// truth for accounts), and pin PORT when it came from the environment.
+	env := map[string]string{}
+	for _, kv := range os.Environ() {
+		if i := strings.Index(kv, "="); i > 0 {
+			env[kv[:i]] = kv[i+1:]
+		}
+	}
+	for k, v := range envMap {
+		env[k] = v
+	}
+	// Plugin config beats the .env file, so one config.yaml entry owns the account
+	// list: no separate shim .env or systemd unit has to exist.
+	if accts := cfgString(&shimAccts, ""); accts != "" {
+		env["COMMANDCODE_ACCOUNTS"] = accts
+	}
+	if p := os.Getenv("COMMANDCODE_SHIM_PORT"); p != "" {
+		env["PORT"] = p
+	}
+	envList := make([]string, 0, len(env))
+	for k, v := range env {
+		envList = append(envList, k+"="+v)
+	}
+	cmd := exec.Command(node, script)
+	cmd.Env = envList
+	if envFile != "" {
+		cmd.Dir = filepath.Dir(envFile)
+	}
+	cmd.Stdout = os.Stderr
+	cmd.Stderr = os.Stderr
+	// Die with CPA instead of lingering as an orphan if the host exits hard.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
+	if errStart := cmd.Start(); errStart != nil {
+		shimLogf("start failed (node=%s): %v", node, errStart)
+		return
+	}
+	shimCmd = cmd
+	shimLogf("started pid=%d node=%s script=%s port=%s", cmd.Process.Pid, node, script, port)
+	go func(c *exec.Cmd) {
+		errWait := c.Wait()
+		shimMu.Lock()
+		if shimCmd == c {
+			shimCmd = nil
+		}
+		shimMu.Unlock()
+		shimLogf("exited pid=%d err=%v", c.Process.Pid, errWait)
+	}(cmd)
+	if wait {
+		for waited := 0; waited < 5000; waited += 200 {
+			if shutdownF.Load() {
+				break
+			}
+			if shimHealthy(host, port) {
+				return
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+}
+
+func stopShim() {
+	shimMu.Lock()
+	cmd := shimCmd
+	shimMu.Unlock()
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+	}
 }
 
 // ---- Quota fetch ----------------------------------------------------------
@@ -620,12 +880,43 @@ func parseAuth(request []byte) ([]byte, error) {
 	return okEnvelope(authParseResponse{Handled: true, Auth: build(name, doc.APIKey, doc.Label, req.Path, req.FileName)})
 }
 
+// catalogRoster is the list CPA publishes: the shim's live /v1/models roster when
+// it answers, otherwise staticCatalog. One fetch per call is cheap (loopback) and
+// keeps the plugin free of a second roster to maintain.
+func catalogRoster() []modelEntry {
+	host, port := shimTarget(parseEnvFile(findShimEnvFile()))
+	doc, err := getJSON[struct {
+		Data []struct {
+			ID              string   `json:"id"`
+			Name            string   `json:"name"`
+			ContextLength   int64    `json:"context_length"`
+			MaxCompletion   int64    `json:"max_completion_tokens"`
+			InputModalities []string `json:"input_modalities"`
+		} `json:"data"`
+	}]("http://"+host+":"+port+"/v1/models", "")
+	if err != nil || len(doc.Data) == 0 {
+		return staticCatalog
+	}
+	out := make([]modelEntry, 0, len(doc.Data))
+	for _, m := range doc.Data {
+		out = append(out, modelEntry{
+			name:  firstNonEmpty(m.Name, m.ID),
+			alias: m.ID,
+			ctx:   m.ContextLength,
+			max:   m.MaxCompletion,
+			input: m.InputModalities,
+		})
+	}
+	return out
+}
+
 // Advertise the shared roster so routing and model lists stay identical for
 // every account; the shim serves the same catalog regardless of which key is
 // used, only the credit balance differs.
 func modelsResponse() []byte {
-	models := make([]map[string]any, 0, len(modelCatalog))
-	for _, m := range modelCatalog {
+	roster := catalogRoster()
+	models := make([]map[string]any, 0, len(roster))
+	for _, m := range roster {
 		models = append(models, map[string]any{
 			"ID":                       m.alias,
 			"Object":                   "model",
@@ -659,6 +950,10 @@ func fetchQuota(request []byte) ([]byte, error) {
 	if len(request) > 0 {
 		_ = json.Unmarshal(request, &req)
 	}
+	// The embedded shim may not be up yet if quota is fetched before the
+	// register-time spawn finished; bring it up (or reuse the healthy
+	// externally managed one) so the quota call below does not race it.
+	ensureShim(true)
 	// The quota card comes from the local commandcode2api shim, not from CommandCode
 	// directly: the shim is the only component holding the real user_... key. The
 	// credential's api_key attribute is just the loopback token CPA uses to reach the

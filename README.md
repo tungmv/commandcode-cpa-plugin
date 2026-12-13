@@ -8,8 +8,26 @@ This is the CPA-side plugin. The pi → CPA shim lives in [pi-cpa-provider](http
 
 - Parses `~/.config/cliproxyapi/auths/commandcode.json` into one credential per account.
 - Serves `/v1/quota` through CPA's quota provider, so every subscription gets its own card.
-- Publishes the Command Code model catalog under the compat provider key.
+- Publishes the Command Code model catalog under the compat provider key. The roster is discovered, not hardcoded: the shim refreshes it hourly from Command Code's own client catalog (`https://api.commandcode.ai/provider/v1/models?view=client`, the same registry `cmd --list-models` reads) and keeps the open-weight, Go-eligible rows; the plugin reads that list back for CPA. A newly released model appears with no code change. `staticCatalog` in `main.go` is only the floor used before, or if, the shim does not answer. The `models:` list under `openai-compatibility` in `config.yaml` does not gate this — CPA routes by prefix.
 - Uses the C ABI + JSON envelope only — no dependency on CPA's Go module. Inference still flows through CPA's `openai-compatibility` channel pointing at the shim.
+- Embeds the commandcode2api shim (`shim/app.mjs`) and auto-starts it when CPA loads the plugin — no separate shim service to run (see below).
+
+## Bundled shim
+
+The commandcode2api shim (`shim/app.mjs`) is embedded into the plugin binary. When CPA loads the plugin, the plugin starts the shim as a child process (`node`, extracted to `~/.cache/cliproxy-commandcode-shim/app.mjs`) and stops it on shutdown — deploying the plugin is enough, no separate `commandcode2api` service is needed. If a shim is already healthy on the configured port, the plugin reuses it instead of spawning a second one.
+
+Accounts come from the plugin config itself (`accounts:` below), which the plugin
+passes to the shim as `COMMANDCODE_ACCOUNTS`. Nothing else has to exist: no shim
+`.env`, no `commandcode2api` systemd unit. If a shim is already healthy on the
+configured port, the plugin reuses it instead of spawning a second one.
+
+Later sources still win when you need them: the shim's own `.env`
+(`~/apps/commandcode2api/.env`), then the plugin config. Overrides:
+
+- `COMMANDCODE_SHIM_AUTOSTART=0` — never spawn; expect an externally managed shim.
+- `COMMANDCODE_SHIM_ENV_FILE=/path/.env` / plugin config `shim_env_file:` — shim env file.
+- `COMMANDCODE_NODE=/path/node` / plugin config `node_path:` — node binary.
+- `COMMANDCODE_SHIM_PORT=` / `.env` `PORT` — shim port (default 18611).
 
 ## Build
 
@@ -31,6 +49,9 @@ plugins:
       # Namespace used by the compat channel. Keep in sync with
       # openai-compatibility[].prefix in CPA config.
       prefix: "commandcode"
+      # The Go-plan keys the embedded shim serves. Names must match the tokens the
+      # compat channel sends as cc_<name>. This replaces a shim .env entirely.
+      accounts: "main=user_aaa,acc2=user_bbb"
       # Optional overrides
       # base_url: "http://127.0.0.1:18611/v1"
       # cli_version: "0.52.1"
