@@ -195,34 +195,129 @@ indexModels();
 const isGeoBlocked = (id) => id.startsWith("meta/muse-ember");
 
 const CATALOG_URL = `${BASE_URL}/provider/v1/models?view=client`;
+const CATALOG_SCHEMA_VERSION = 1;
+const CATALOG_TIMEOUT_MS = 10_000;
+const CATALOG_POLL_FLOOR_MS = 60_000;
+const CATALOG_POLL_CEILING_MS = 24 * 60 * 60_000;
+const CATALOG_POLL_BACKGROUND_FACTOR = 4;
+const CATALOG_BACKOFF_CAP_FACTOR = 4;
+const CATALOG_JITTER = 0.2;
+// Same switch the harness honours (command-code dist/cli.mjs).
+const CATALOG_DISABLE_ENV = "CMD_DISABLE_REMOTE_MODEL_CATALOG";
 let catalogVersion = null;
+let catalogRefreshSeconds = null;
+let catalogFailures = 0;
+let catalogRetryAfterMs;
+let catalogLastCheckedAt;
+let catalogTimer;
+let catalogInFlight;
+
+const catalogDisabled = () => process.env[CATALOG_DISABLE_ENV] === "1" || process.env[CATALOG_DISABLE_ENV] === "true";
+
+function parseRetryAfterMs(header) {
+	if (!header) return undefined;
+	const raw = header.trim();
+	if (/^\d+$/.test(raw)) return 1000 * Number(raw);
+	const at = Date.parse(raw);
+	return Number.isNaN(at) ? undefined : Math.max(0, at - Date.now());
+}
+
+function catalogRows(doc) {
+	// The harness rejects a body whose schemaVersion is not 1; do the same so a
+	// future catalog shape is a loud failure, not a silently half-read roster.
+	if (doc?.schemaVersion !== CATALOG_SCHEMA_VERSION) throw new Error(`unsupported catalog schemaVersion ${doc?.schemaVersion}`);
+	if (!Array.isArray(doc.data)) throw new Error("catalog data is not an array");
+	// The picker predicate: open-weight rows the Go plan can run, minus
+	// geo-blocked ids (the catalog carries no geo field).
+	return doc.data
+		.filter((m) => m?.id && !isGeoBlocked(m.id) && m.category === "opensource" && m.minimumPlan === "individual-go")
+		.map((m) => ({
+			name: m.id,
+			alias: m.id.split("/").pop(),
+			reasoning: (m.reasoningEfforts?.length ?? 0) > 0,
+			input: (m.inputModalities ?? ["text"]).filter((k) => k === "text" || k === "image"),
+			ctx: m.context_length || 128_000,
+			max: m.maxOutputTokens || 65_536,
+		}));
+}
 
 async function refreshCatalog() {
-	try {
-		const res = await fetch(CATALOG_URL, { signal: AbortSignal.timeout(15_000) });
-		if (!res.ok) throw new Error(`catalog HTTP ${res.status}`);
-		const doc = await res.json();
-		const rows = (Array.isArray(doc?.data) ? doc.data : [])
-			.filter((m) => m?.id && !isGeoBlocked(m.id) && m.category === "opensource" && m.minimumPlan === "individual-go")
-			.map((m) => ({
-				name: m.id,
-				alias: m.id.split("/").pop(),
-				reasoning: (m.reasoningEfforts?.length ?? 0) > 0,
-				input: (m.inputModalities ?? ["text"]).filter((k) => k === "text" || k === "image"),
-				ctx: m.context_length || 128_000,
-				max: m.maxOutputTokens || 65_536,
-			}));
-		if (!rows.length) throw new Error("catalog returned no usable models");
-		MODELS = rows;
-		catalogVersion = doc.catalogVersion ?? null;
-		indexModels();
-		console.log(`catalog: ${rows.length} models (version ${catalogVersion})`);
-		return true;
-	} catch (err) {
-		// Keep the previous roster: a transient failure must not empty the picker.
-		console.log(`catalog: refresh failed (${err.message}); keeping ${MODELS.length} models`);
-		return false;
+	if (catalogDisabled() || catalogInFlight) return catalogInFlight ?? false;
+	catalogInFlight = (async () => {
+		const headers = { accept: "application/json" };
+		// Conditional GET: an unchanged catalog answers 304 and is re-adopted for free.
+		if (catalogVersion) headers["if-none-match"] = `"${catalogVersion}"`;
+		let counted = false;
+		const fail = (retryAfterMs) => {
+			if (!counted) catalogFailures += 1;
+			counted = true;
+			catalogRetryAfterMs = retryAfterMs;
+		};
+		try {
+			const res = await fetch(CATALOG_URL, { headers, signal: AbortSignal.timeout(CATALOG_TIMEOUT_MS) });
+			catalogLastCheckedAt = Date.now();
+			if (res.status === 304) {
+				catalogFailures = 0;
+				catalogRetryAfterMs = undefined;
+				return true;
+			}
+			if (!res.ok) {
+				fail(res.status === 429 || res.status === 503 ? parseRetryAfterMs(res.headers.get("retry-after")) : undefined);
+				throw new Error(`catalog HTTP ${res.status}`);
+			}
+			const doc = await res.json();
+			const rows = catalogRows(doc);
+			if (!rows.length) throw new Error("catalog returned no usable models");
+			MODELS = rows;
+			catalogVersion = doc.catalogVersion ?? null;
+			catalogRefreshSeconds = doc.refreshAfterSeconds ?? null;
+			catalogFailures = 0;
+			catalogRetryAfterMs = undefined;
+			indexModels();
+			console.log(`catalog: ${rows.length} models (version ${catalogVersion})`);
+			return true;
+		} catch (err) {
+			// Keep the previous roster: a transient failure must not empty the picker.
+			fail(catalogRetryAfterMs);
+			console.log(`catalog: refresh failed (${err.message}); keeping ${MODELS.length} models`);
+			return false;
+		} finally {
+			catalogInFlight = undefined;
+		}
+	})();
+	return catalogInFlight;
+}
+
+// Cadence mirrors the harness: refreshAfterSeconds clamped to 60s..24h,
+// exponential backoff on failures (Retry-After honoured), 4x slower while idle,
+// 20% jitter so many shims do not hit the gateway in lockstep.
+function catalogIntervalMs() {
+	if (typeof catalogRefreshSeconds === "number" && catalogRefreshSeconds > 0) {
+		return Math.min(CATALOG_POLL_CEILING_MS, Math.max(CATALOG_POLL_FLOOR_MS, catalogRefreshSeconds * 1000));
 	}
+	return 60 * 60_000;
+}
+
+function scheduleCatalogRefresh({ background = false } = {}) {
+	clearTimeout(catalogTimer);
+	catalogTimer = undefined;
+	if (catalogDisabled()) return;
+	const interval = catalogIntervalMs();
+	const cap = interval * CATALOG_BACKOFF_CAP_FACTOR;
+	const jitter = 1 + CATALOG_JITTER * Math.random();
+	let delay;
+	if (catalogFailures > 0) {
+		delay = Math.min(cap, Math.max(Math.min(cap, interval * 2 ** catalogFailures), catalogRetryAfterMs ?? 0) * jitter);
+	} else {
+		const target = background ? interval * CATALOG_POLL_BACKGROUND_FACTOR : interval;
+		const elapsed = catalogLastCheckedAt === undefined ? 0 : Math.max(0, Date.now() - catalogLastCheckedAt);
+		delay = Math.max(0, target - Math.min(target, elapsed)) * jitter;
+	}
+	catalogTimer = setTimeout(() => {
+		catalogTimer = undefined;
+		void refreshCatalog().then(() => scheduleCatalogRefresh({ background }));
+	}, delay);
+	catalogTimer.unref?.();
 }
 
 function resolveModel(id) {
@@ -818,9 +913,13 @@ function handleModels(res) {
 			context_length: m.ctx,
 			max_completion_tokens: m.max,
 			input_modalities: m.input,
+			reasoning: m.reasoning,
 			supported_endpoints: ["/chat/completions"],
 		})),
 		model_catalog_version: catalogVersion,
+		// Present so the plugin can tell a fresh catalog from the static floor
+		// without asking the shim twice.
+		model_catalog_source: catalogVersion ? "catalog" : "static",
 	});
 }
 
@@ -976,9 +1075,9 @@ server.listen(PORT, HOST, () => {
 	console.log(
 		`commandcode2api listening on http://${HOST}:${PORT} (models=${MODELS.length}, accounts=${ACCOUNTS.length} [${ACCOUNTS.map((a) => a.name).join(", ")}], cli=${CLI_VERSION}, zdr=${ZDR ? "on" : "off"})`,
 	);
-	// Refresh now and hourly: the catalog is the roster's source of truth.
-	void refreshCatalog();
-	setInterval(refreshCatalog, 60 * 60_000).unref();
+	// Refresh now, then poll on the catalog's own cadence: the catalog is the
+	// roster's source of truth, so the shim never hardcodes how often it changes.
+	void refreshCatalog().then(() => scheduleCatalogRefresh());
 });
 
 for (const sig of ["SIGINT", "SIGTERM"]) {
