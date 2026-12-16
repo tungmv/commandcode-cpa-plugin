@@ -91,7 +91,7 @@ const (
 	pluginID      = "commandcode"
 	defaultPrefix = pluginID
 	defaultBase   = "https://api.commandcode.ai"
-	defaultClient = "0.52.1"
+	defaultClient = "1.96.3"
 )
 
 // Method names from sdk/pluginabi/types.go.
@@ -337,9 +337,8 @@ var staticCatalog = []modelEntry{
 	{"tencent/Hy3", "hy3", 262144, 65536, []string{"text"}},
 	{"nvidia/nemotron-3-ultra-550b-a55b", "nemotron-3-ultra", 1000000, 131072, []string{"text"}},
 	{"thinkingmachines/inkling", "inkling", 256000, 65536, []string{"text", "image"}},
-	{"meta/muse-ember", "muse-ember", 1048576, 65536, []string{"text", "image"}},
-	{"meta/muse-ember-1.1", "muse-ember-1.1", 1048576, 65536, []string{"text", "image"}},
-	{"meta/muse-ember-1.1:free", "muse-ember-1.1:free", 1048576, 65536, []string{"text", "image"}},
+	// meta/muse-ember* omitted: the :free window closed 2026-12-15 and the paid
+	// variant is geo-blocked (shim/app.mjs isGeoBlocked).
 	{"stealth/glyph-cluster:free", "glyph", 262144, 65536, []string{"text"}},
 	{"stealth/tinsel-alpha:free", "tinsel", 1048576, 65536, []string{"text", "image"}},
 	{"stealth/crux-alpha:free", "crux", 1048576, 65536, []string{"text", "image"}},

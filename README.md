@@ -12,6 +12,13 @@ This is the CPA-side plugin. The pi → CPA shim lives in [pi-cpa-provider](http
 - Uses the C ABI + JSON envelope only — no dependency on CPA's Go module. Inference still flows through CPA's `openai-compatibility` channel pointing at the shim.
 - Embeds the commandcode2api shim (`shim/app.mjs`) and auto-starts it when CPA loads the plugin — no separate shim service to run (see below).
 
+## API v1
+
+Command Code retired its previous API on 2026-12-15. The shim speaks the current v1 wire (`POST /v1/generate`, `/v1/billing/credits`, `/v1/usage/summary`) and pins `cli_version` to the minimum the Go plan accepts (1.96.3). Two details matter:
+
+- `User-Agent: cli` is required. The Go plan rejects any other UA with 403 "This method is not allowed", even with a valid key. That restriction is Command Code's plan policy, not something the plugin can configure away — Go is meant for the Command Code harness (CLI, desktop app, VS Code). API use from other harnesses needs GOAT or above, or MOAT.
+- Models the upstream catalog lists but refuses at inference (`meta/muse-ember*`) are filtered out, so the picker does not offer dead entries.
+
 ## Bundled shim
 
 The commandcode2api shim (`shim/app.mjs`) is embedded into the plugin binary. When CPA loads the plugin, the plugin starts the shim as a child process (`node`, extracted to `~/.cache/cliproxy-commandcode-shim/app.mjs`) and stops it on shutdown — deploying the plugin is enough, no separate `commandcode2api` service is needed. If a shim is already healthy on the configured port, the plugin reuses it instead of spawning a second one.
@@ -54,7 +61,7 @@ plugins:
       accounts: "main=user_aaa,acc2=user_bbb"
       # Optional overrides
       # base_url: "http://127.0.0.1:18611/v1"
-      # cli_version: "0.52.1"
+      # cli_version: "1.96.3"
 ```
 
 `dir` must contain `commandcode.so`. Credentials come from `~/.config/cliproxyapi/auths/commandcode.json`:

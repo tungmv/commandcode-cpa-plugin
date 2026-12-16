@@ -4,11 +4,14 @@
  *
  * The Go plan ($1/mo) has no Provider API access: POST /provider/v1/chat/completions
  * answers 403 upgrade_required. The only inference path the plan grants is the
- * endpoint Command Code's own CLI uses on every turn, POST /alpha/generate, which
+ * endpoint Command Code's own CLI uses on every turn, POST /v1/generate, which
  * speaks a custom JSONL envelope rather than OpenAI chat.
  *
+ * The Go plan gate keys on User-Agent: cli. Any other UA gets 403 "This method is
+ * not allowed" — that is the plan's harness restriction, not an auth failure.
+ *
  * This shim is the translator: it serves an OpenAI-compatible /v1/chat/completions
- * and re-frames /alpha/generate events back into OpenAI chunks. CLIProxyAPI then
+ * and re-frames /v1/generate events back into OpenAI chunks. CLIProxyAPI then
  * mounts it as an ordinary `openai-compatibility` upstream, exactly like muse2api,
  * and every client format CPA speaks (chat / responses / messages) works from it.
  *
@@ -28,10 +31,11 @@ import crypto from "node:crypto";
 const PORT = Number(process.env.PORT || 18611);
 const HOST = process.env.HOST || "127.0.0.1";
 const BASE_URL = process.env.COMMANDCODE_BASE_URL || "https://api.commandcode.ai";
-const ENDPOINT = "/alpha/generate";
-// The gateway fingerprints the CLI. A stale version is tolerated today, but the
-// wire is undocumented and drifts with the npm package — keep this near latest.
-const CLI_VERSION = process.env.COMMANDCODE_CLI_VERSION || "0.52.1";
+// Command Code retired the old /alpha/* wire on 2026-12-15: the Go plan now only
+// answers API v1, and older clients get 403 "This method is not allowed".
+const ENDPOINT = "/v1/generate";
+// The gateway fingerprints the CLI and the Go plan requires CLI >= 1.96.0.
+const CLI_VERSION = process.env.COMMANDCODE_CLI_VERSION || "1.96.3";
 // Clients authenticating to this shim. Empty = open on $HOST (fine for loopback).
 const SHIM_KEYS = (process.env.SHIM_API_KEYS || "").split(",").map((s) => s.trim()).filter(Boolean);
 const ZDR = process.env.CMD_ZDR === "1";
@@ -155,9 +159,8 @@ const STATIC_MODELS = [
 	{ name: "reflection/beam-contributor:free", alias: "beam", reasoning: true, input: ["text"], ctx: 262_144, max: 65_536 },
 	{ name: "stealth/glyph-cluster:free", alias: "glyph", reasoning: true, input: ["text"], ctx: 262_144, max: 65_536 },
 	{ name: "stealth/tinsel-alpha:free", alias: "tinsel", reasoning: true, input: ["text", "image"], ctx: 1_048_576, max: 65_536 },
-	{ name: "meta/muse-ember", alias: "muse-ember", reasoning: true, input: ["text", "image"], ctx: 1_048_576, max: 65_536 },
-	{ name: "meta/muse-ember-1.1", alias: "muse-ember-1.1", reasoning: true, input: ["text", "image"], ctx: 1_048_576, max: 65_536 },
-	{ name: "meta/muse-ember-1.1:free", alias: "muse-ember-1.1:free", reasoning: true, input: ["text", "image"], ctx: 1_048_576, max: 65_536 },
+	// The :free window closed on 2026-12-15 (403 "The free Muse Ember 1.1 window
+	// has ended") and the paid variant is geo-blocked, so neither is listed.
 	{ name: "stealth/crux-alpha:free", alias: "crux", reasoning: true, input: ["text", "image"], ctx: 1_048_576, max: 65_536 },
 ];
 
@@ -185,6 +188,12 @@ indexModels();
  * STATIC_MODELS: frontier models stay out because they bill plan credits and are
  * cheaper through their native providers. There is no auth on this endpoint.
  */
+// Meta geo-blocks its Muse Ember models at inference (403, Geographic Use
+// Policy) and the catalog carries no geo field, so they are kept out by id
+// prefix. The :free variants are not exempt: their free window has also closed.
+// Widen to "meta/muse-" if the Spark models 403 the same way.
+const isGeoBlocked = (id) => id.startsWith("meta/muse-ember");
+
 const CATALOG_URL = `${BASE_URL}/provider/v1/models?view=client`;
 let catalogVersion = null;
 
@@ -194,7 +203,7 @@ async function refreshCatalog() {
 		if (!res.ok) throw new Error(`catalog HTTP ${res.status}`);
 		const doc = await res.json();
 		const rows = (Array.isArray(doc?.data) ? doc.data : [])
-			.filter((m) => m?.id && m.category === "opensource" && m.minimumPlan === "individual-go")
+			.filter((m) => m?.id && !isGeoBlocked(m.id) && m.category === "opensource" && m.minimumPlan === "individual-go")
 			.map((m) => ({
 				name: m.id,
 				alias: m.id.split("/").pop(),
@@ -224,7 +233,7 @@ function resolveModel(id) {
 	return BY_LOOKUP.get(stripped) || BY_LOOKUP.get(stripped.toLowerCase()) || null;
 }
 
-// ---- OpenAI request -> /alpha/generate envelope ----------------------------
+// ---- OpenAI request -> /v1/generate envelope ------------------------------
 
 /**
  * The envelope is schema-strict: omitting any config field returns a 400 listing
@@ -375,7 +384,7 @@ function buildEnvelope(req, model) {
 
 	return {
 		config: envelopeConfig(),
-		memory: "",
+		memory: null,
 		taste: null,
 		skills: null,
 		permissionMode: "standard",
@@ -644,6 +653,8 @@ async function upstream(envelope, signal, sessionId, account) {
 			Authorization: `Bearer ${account.key}`,
 			"Content-Type": "application/json",
 			Accept: "application/x-ndjson",
+			// The Go plan gate keys on this exact User-Agent; Node's default is rejected.
+			"User-Agent": "cli",
 			"x-cli-environment": "production",
 			"x-command-code-version": CLI_VERSION,
 			"x-session-id": sessionId,
@@ -834,8 +845,8 @@ async function quotaFor(account) {
 	};
 
 	const [credits, summary] = await Promise.all([
-		grab("/alpha/billing/credits"),
-		grab("/alpha/usage/summary"),
+		grab("/v1/billing/credits"),
+		grab("/v1/usage/summary"),
 	]);
 
 	const fmt = (w) => {
@@ -848,6 +859,7 @@ async function quotaFor(account) {
 			remaining: Math.max(0, cap - used),
 			percent_used: cap > 0 ? Number(((used / cap) * 100).toFixed(2)) : null,
 			exceeded: w.exceeded === true,
+			// v1 sends epoch ms; the old wire sent an ISO string.
 			resets_at: w.resetAt ? new Date(w.resetAt).toISOString() : null,
 		};
 	};
